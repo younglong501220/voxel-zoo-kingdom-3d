@@ -637,6 +637,7 @@
       <button class="icon-btn" id="btn-analytics" title="過去 10 分鐘趨勢圖表">📊</button>
       <button class="icon-btn" id="btn-sound" title="切換音效">🔊</button>
       <button class="icon-btn" id="btn-help" title="玩法說明">❓</button>
+      <button class="icon-btn" id="btn-reset-save" title="重新開始（清除存檔）">🔄</button>
     </div>
   </header>
 
@@ -1051,6 +1052,7 @@
 
       let toastTimer = null;
       function showToast(msg, type = 'normal') {
+        if (restoringSave) return;
         dom.toast.textContent = msg;
         dom.toast.className = 'hud-panel show' + (type === 'warn' ? ' warn' : type === 'good' ? ' good' : '');
         clearTimeout(toastTimer);
@@ -5519,13 +5521,105 @@
       // ==========================================
       // 16. 初始化與主迴圈（含軟體 WebGL 節奏保護）
       // ==========================================
+      // ==========================================
+      // 17. 本機存檔：園區佈置（環境、圍欄、商店、設施、餵食器）、動物、員工、資金與園區等級
+      //     存在這台裝置的瀏覽器，每 5 秒與關閉分頁時自動存檔
+      // ==========================================
+      var restoringSave = false;
+      var savingDisabled = false;
+      const ZOO_SAVE_KEY = 'voxel-zoo-kingdom-3d-save-v1';
+
+      function collectSaveData() {
+        const biomes = [];
+        const cells = [];
+        for (let gx = 0; gx < GRID_SIZE; gx++) {
+          for (let gz = 0; gz < GRID_SIZE; gz++) {
+            const c = grid[gx] && grid[gx][gz];
+            if (!c) continue;
+            if (c.biome && c.biome !== 'grass') biomes.push([gx, gz, c.biome]);
+            if (c.type === 'FENCE' || c.type === 'SHOP' || c.type === 'AMENITY' || c.type === 'FEEDER') {
+              cells.push([gx, gz, c.type, c.shopType || c.amenityType || null]);
+            }
+          }
+        }
+        return {
+          v: 1,
+          money: state.money,
+          cleanliness: state.cleanliness,
+          satisfaction: state.satisfaction,
+          zooLevel: state.zooLevel,
+          totalVisitorsServed: state.totalVisitorsServed,
+          totalRevenue: state.totalRevenue,
+          biomes,
+          cells,
+          animals: animals.map(a => [a.def.id, a.homeGx, a.homeGz, Math.round(a.hunger)]),
+          staff: staff.map(s => {
+            const p = worldToGrid(s.mesh.position.x, s.mesh.position.z);
+            return [s.role, p.gx, p.gz];
+          })
+        };
+      }
+
+      function restoreSaveData(d) {
+        if (!d || d.v !== 1) return false;
+        restoringSave = true;
+        const prevSound = state.soundEnabled;
+        state.soundEnabled = false;
+        state.zooLevel = d.zooLevel || 1;
+        state.money = 1e12;
+        const place = (tool, gx, gz) => { state.tool = tool; try { tryBuildAt(gx, gz); } catch (e) { /* 單一物件失敗不影響其他 */ } };
+        try {
+          (d.biomes || []).forEach(([gx, gz, biome]) => place('biome_' + biome, gx, gz));
+          (d.cells || []).filter(c => c[2] === 'FENCE').forEach(([gx, gz]) => place('fence', gx, gz));
+          (d.cells || []).filter(c => c[2] === 'SHOP' || c[2] === 'AMENITY').forEach(([gx, gz, , kind]) => kind && place(kind, gx, gz));
+          (d.cells || []).filter(c => c[2] === 'FEEDER').forEach(([gx, gz]) => place('feed', gx, gz));
+          (d.animals || []).forEach(([id, gx, gz, hunger]) => {
+            const before = animals.length;
+            place('animal_' + id, gx, gz);
+            if (animals.length > before && typeof hunger === 'number') animals[animals.length - 1].hunger = hunger;
+          });
+          (d.staff || []).forEach(([role, gx, gz]) => place(role, gx, gz));
+        } finally {
+          state.tool = 'fence';
+          state.money = d.money;
+          state.cleanliness = d.cleanliness;
+          state.satisfaction = d.satisfaction;
+          state.totalVisitorsServed = d.totalVisitorsServed;
+          state.totalRevenue = d.totalRevenue;
+          state.soundEnabled = prevSound;
+          restoringSave = false;
+        }
+        return true;
+      }
+
+      function saveZoo() {
+        if (savingDisabled || restoringSave) return;
+        try { localStorage.setItem(ZOO_SAVE_KEY, JSON.stringify(collectSaveData())); } catch (e) { /* 無法存檔時略過 */ }
+      }
+
       buildSandboxEnvironment();
+      let zooSaveLoaded = false;
+      try {
+        const raw = localStorage.getItem(ZOO_SAVE_KEY);
+        if (raw) zooSaveLoaded = restoreSaveData(JSON.parse(raw));
+      } catch (e) { /* 存檔損壞就開新園區 */ }
+      setInterval(saveZoo, 5000);
+      window.addEventListener('pagehide', saveZoo);
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveZoo(); });
+      const resetBtn = document.getElementById('btn-reset-save');
+      if (resetBtn) resetBtn.addEventListener('click', () => {
+        if (!window.confirm('確定要重新開始嗎？目前的園區、動物與資金都會清除。')) return;
+        savingDisabled = true;
+        try { localStorage.removeItem(ZOO_SAVE_KEY); } catch (e) { /* ignore */ }
+        window.location.reload();
+      });
+      if (zooSaveLoaded) setTimeout(() => showToast('已讀取上次的園區進度'), 600);
       refreshUnlockCards();
       updateHUD();
       if (!isSoftwareGl) {
         renderer.compile(scene, camera);
       }
-      setTimeout(() => showToast('歡迎園長！先用圍欄圍出一塊地，再選環境與動物吧！'), 500);
+      if (!zooSaveLoaded) setTimeout(() => showToast('歡迎園長！先用圍欄圍出一塊地，再選環境與動物吧！'), 500);
 
       let frameId = 0;
       let lastTime = performance.now();
